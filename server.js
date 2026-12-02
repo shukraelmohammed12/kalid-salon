@@ -14,15 +14,23 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const app = express();
 const port = Number(process.env.PORT || 3000);
-const databaseUrl = process.env.DATABASE_URL || process.env.DATABASE_URL_UNPOOLED;
-const sql = databaseUrl ? neon(databaseUrl) : null;
-const backendOnly = process.env.BACKEND_ONLY === 'true';
-const allowedOrigins = new Set(
-    String(process.env.FRONTEND_ORIGIN || 'http://localhost:3000')
-        .split(',')
-        .map((origin) => origin.trim().replace(/\/$/, ''))
-        .filter(Boolean)
-);
+const sql = process.env.DATABASE_URL ? neon(process.env.DATABASE_URL) : null;
+const databaseReady = sql
+    ? Promise.all([
+        sql`
+            CREATE TABLE IF NOT EXISTS bookings (
+                id BIGSERIAL PRIMARY KEY,
+                customer_name VARCHAR(100) NOT NULL,
+                phone VARCHAR(30) NOT NULL,
+                service VARCHAR(100) NOT NULL,
+                message TEXT,
+                status VARCHAR(20) NOT NULL DEFAULT 'pending',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        `,
+        sql`CREATE INDEX IF NOT EXISTS bookings_created_at_idx ON bookings (created_at DESC)`
+    ])
+    : Promise.resolve();
 const adminCookieName = 'kalid_admin_session';
 const adminSessionTtlMs = 8 * 60 * 60 * 1000;
 const allowedStatuses = new Set(['pending', 'confirmed', 'completed', 'cancelled']);
@@ -33,45 +41,29 @@ const allowedServices = new Set([
     'Complete Package'
 ]);
 
-async function ensureDatabaseSchema() {
-    if (!sql) return;
+app.use(express.json({ limit: '10kb' }));
 
-    await sql`
-        CREATE TABLE IF NOT EXISTS bookings (
-            id BIGSERIAL PRIMARY KEY,
-            customer_name VARCHAR(100) NOT NULL,
-            phone VARCHAR(30) NOT NULL,
-            service VARCHAR(100) NOT NULL,
-            message TEXT,
-            status VARCHAR(20) NOT NULL DEFAULT 'pending',
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        )
-    `;
-    await sql`ALTER TABLE bookings ADD COLUMN IF NOT EXISTS message TEXT`;
-    await sql`ALTER TABLE bookings ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'pending'`;
-    await sql`ALTER TABLE bookings ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`;
-    await sql`CREATE INDEX IF NOT EXISTS bookings_created_at_idx ON bookings (created_at DESC)`;
+function getAllowedOrigins() {
+    return String(process.env.CORS_ORIGINS || process.env.FRONTEND_URL || '')
+        .split(',')
+        .map((origin) => origin.trim().replace(/\/+$/, ''))
+        .filter(Boolean);
 }
 
-const databaseReady = ensureDatabaseSchema().catch((error) => {
-    console.error('Database schema setup failed:', error);
-    return error;
-});
-
-app.use(express.json({ limit: '10kb' }));
 app.use((req, res, next) => {
-    const origin = String(req.headers.origin || '').replace(/\/$/, '');
+    const origin = String(req.headers.origin || '').replace(/\/+$/, '');
+    const allowedOrigins = getAllowedOrigins();
 
-    if (origin && allowedOrigins.has(origin)) {
+    if (origin && allowedOrigins.includes(origin)) {
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, OPTIONS');
-        res.setHeader('Vary', 'Origin');
     }
 
     if (req.method === 'OPTIONS') {
-        return origin && allowedOrigins.has(origin)
+        return origin && allowedOrigins.includes(origin)
             ? res.sendStatus(204)
             : res.sendStatus(403);
     }
@@ -147,20 +139,8 @@ app.get('/api/health', async (_req, res) => {
     }
 
     try {
-        const schemaError = await databaseReady;
-        if (schemaError) {
-            return res.status(503).json({ ok: false, error: 'Database schema is not ready.' });
-        }
-
-        const [database] = await sql`
-            SELECT to_regclass('public.bookings') AS bookings_table
-        `;
-
-        if (database.bookings_table !== 'bookings') {
-            console.error('Database health check failed: public.bookings does not exist.');
-            return res.status(503).json({ ok: false, error: 'Database schema is not ready.' });
-        }
-
+        await databaseReady;
+        await sql`SELECT 1`;
         return res.json({ ok: true });
     } catch (error) {
         console.error('Database health check failed:', error);
@@ -195,11 +175,7 @@ app.post('/api/bookings', async (req, res) => {
     }
 
     try {
-        const schemaError = await databaseReady;
-        if (schemaError) {
-            return res.status(503).json({ ok: false, error: 'Database schema is not ready.' });
-        }
-
+        await databaseReady;
         const [booking] = await sql`
             INSERT INTO bookings (customer_name, phone, service, message)
             VALUES (${name}, ${phone}, ${service}, ${message || null})
@@ -212,12 +188,8 @@ app.post('/api/bookings', async (req, res) => {
             createdAt: booking.created_at
         });
     } catch (error) {
-        const errorId = Date.now().toString(36);
-        console.error(`Booking insert failed [${errorId}]:`, error);
-        return res.status(500).json({
-            ok: false,
-            error: `Could not save the booking. Error ID: ${errorId}`
-        });
+        console.error('Booking insert failed:', error);
+        return res.status(500).json({ ok: false, error: 'Could not save the booking.' });
     }
 });
 
@@ -232,11 +204,15 @@ app.post('/api/admin/login', (req, res) => {
         return res.status(401).json({ ok: false, error: 'Incorrect admin password.' });
     }
 
-    const secureCookie = process.env.VERCEL || process.env.NODE_ENV === 'production';
+    const secureCookie = process.env.COOKIE_SECURE !== 'false'
+        && (process.env.VERCEL
+            || process.env.RENDER
+            || process.env.RENDER_EXTERNAL_URL
+            || process.env.NODE_ENV === 'production');
     const cookieParts = [
         `${adminCookieName}=${createAdminSession()}`,
         'HttpOnly',
-        secureCookie ? 'SameSite=None' : 'SameSite=Strict',
+        'SameSite=None',
         'Path=/',
         `Max-Age=${adminSessionTtlMs / 1000}`
     ];
@@ -250,10 +226,7 @@ app.post('/api/admin/login', (req, res) => {
 });
 
 app.post('/api/admin/logout', (_req, res) => {
-    const sameSite = process.env.VERCEL || process.env.NODE_ENV === 'production'
-        ? 'SameSite=None; Secure'
-        : 'SameSite=Strict';
-    res.setHeader('Set-Cookie', `${adminCookieName}=; HttpOnly; ${sameSite}; Path=/; Max-Age=0`);
+    res.setHeader('Set-Cookie', `${adminCookieName}=; HttpOnly; SameSite=None; Secure; Path=/; Max-Age=0`);
     return res.json({ ok: true });
 });
 
@@ -271,6 +244,7 @@ app.get('/api/admin/bookings', requireAdmin, async (_req, res) => {
     }
 
     try {
+        await databaseReady;
         const bookings = await sql`
             SELECT id, customer_name, phone, service, message, status, created_at
             FROM bookings
@@ -302,6 +276,7 @@ app.patch('/api/admin/bookings/:id', requireAdmin, async (req, res) => {
     }
 
     try {
+        await databaseReady;
         const [booking] = await sql`
             UPDATE bookings
             SET status = ${status}
@@ -320,24 +295,14 @@ app.patch('/api/admin/bookings/:id', requireAdmin, async (req, res) => {
     }
 });
 
-if (!backendOnly) {
-    // Friendly admin URL for local development and Vercel deployments.
-    app.get('/admin', (_req, res) => {
-        return res.sendFile(path.join(__dirname, 'public', 'admin.html'));
-    });
+// Friendly admin URL for both local development and Vercel deployments.
+app.get('/admin', (_req, res) => {
+    return res.sendFile(path.join(__dirname, 'public', 'admin.html'));
+});
 
-    // Vercel serves files from /public through its CDN. This middleware keeps
-    // the same static-file behavior when running locally with `npm start`.
-    app.use(express.static(path.join(__dirname, 'public')));
-} else {
-    app.get('/', (_req, res) => {
-        return res.json({
-            ok: true,
-            service: 'Kalid Barber Studio API',
-            health: '/api/health'
-        });
-    });
-}
+// Vercel serves files from /public through its CDN. This middleware keeps the
+// same static-file behavior when running locally with `npm start`.
+app.use(express.static(path.join(__dirname, 'public')));
 
 // Vercel imports the Express app as a serverless function. Start a local
 // listener only when running outside Vercel.

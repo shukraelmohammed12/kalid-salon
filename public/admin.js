@@ -9,11 +9,6 @@ const stats = document.getElementById('stats');
 const refreshButton = document.getElementById('refreshButton');
 const logoutButton = document.getElementById('logoutButton');
 const statuses = ['pending', 'confirmed', 'completed', 'cancelled'];
-const apiBaseUrl = String(window.KALID_API_URL || '').replace(/\/$/, '');
-
-function apiUrl(path) {
-    return `${apiBaseUrl}${path}`;
-}
 
 function showFeedback(element, message, isError = false) {
     element.textContent = message;
@@ -90,9 +85,12 @@ async function loadBookings() {
     refreshButton.disabled = true;
 
     try {
-        const response = await fetch(apiUrl('/api/admin/bookings'), { credentials: 'include' });
+        const response = await fetch(window.kalidApiUrl('/api/admin/bookings'), {
+            credentials: 'include'
+        });
         const result = await response.json().catch(() => ({}));
         if (response.status === 401) {
+            showFeedback(dashboardFeedback, 'Your admin session expired. Please sign in again.', true);
             showLogin();
             return;
         }
@@ -123,7 +121,7 @@ loginForm.addEventListener('submit', async (event) => {
     button.disabled = true;
 
     try {
-        const response = await fetch(apiUrl('/api/admin/login'), {
+        const response = await fetch(window.kalidApiUrl('/api/admin/login'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             credentials: 'include',
@@ -146,7 +144,7 @@ bookingRows.addEventListener('change', async (event) => {
     select.disabled = true;
 
     try {
-        const response = await fetch(apiUrl(`/api/admin/bookings/${select.dataset.bookingId}`), {
+        const response = await fetch(window.kalidApiUrl(`/api/admin/bookings/${select.dataset.bookingId}`), {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
             credentials: 'include',
@@ -168,11 +166,14 @@ bookingRows.addEventListener('change', async (event) => {
 refreshButton.addEventListener('click', loadBookings);
 
 logoutButton.addEventListener('click', async () => {
-    await fetch(apiUrl('/api/admin/logout'), { method: 'POST', credentials: 'include' });
+    await fetch(window.kalidApiUrl('/api/admin/logout'), {
+        method: 'POST',
+        credentials: 'include'
+    });
     showLogin();
 });
 
-fetch(apiUrl('/api/admin/session'), { credentials: 'include' })
+fetch(window.kalidApiUrl('/api/admin/session'), { credentials: 'include' })
     .then((response) => response.json())
     .then((result) => result.authenticated ? showDashboard() : showLogin())
     .catch(() => showLogin());

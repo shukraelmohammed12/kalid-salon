@@ -116,7 +116,6 @@ window.addEventListener('DOMContentLoaded', event => {
     const feedback    = document.getElementById('formFeedback');
     const btnText     = submitBtn  ? submitBtn.querySelector('.btn-text')    : null;
     const btnSpinner  = submitBtn  ? submitBtn.querySelector('.btn-spinner') : null;
-    const apiBaseUrl  = String(window.KALID_API_URL || '').replace(/\/$/, '');
 
     if (bookingForm) {
         bookingForm.addEventListener('submit', async function (e) {
@@ -135,7 +134,7 @@ window.addEventListener('DOMContentLoaded', event => {
             hideFeedback();
 
             try {
-                const response = await fetch(`${apiBaseUrl}${bookingForm.action}`, {
+                const response = await fetch(window.kalidApiUrl(bookingForm.getAttribute('action')), {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
@@ -155,7 +154,7 @@ window.addEventListener('DOMContentLoaded', event => {
                 bookingForm.reset();
             } catch (error) {
                 console.error('Booking error:', error);
-                showFeedback('error', `❌ ${error.message || 'We could not save your booking. Please call us at +251 93 997 5547.'}`);
+                showFeedback('error', '❌ We could not save your booking. Please call us at +251 93 997 5547.');
             } finally {
                 setLoading(false);
             }
